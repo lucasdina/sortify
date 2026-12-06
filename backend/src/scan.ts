@@ -7,7 +7,7 @@ import { deriveBaseTags, mergeRankedTagSources, normalizeTag, uniqueTags } from 
 import { fetchSubsonicSongs, buildSubsonicStreamUrl, getSubsonicConnection, type SubsonicConnection } from "./subsonic-client.js";
 import { fetchLastFmTags } from "./lastfm.js";
 import { fetchMusicBrainzTags } from "./musicbrainz.js";
-import { audioAnalysisScriptFile, audioAnalysisEnabled, audioAnalysisSampleSeconds, audioAnalysisTimeoutMs, audioAnalysisVersion, generatedArtworkDir, dbFile } from "./config.js";
+import { audioAnalysisScriptFile, audioAnalysisEnabled, audioAnalysisSampleSeconds, audioAnalysisTimeoutMs, audioAnalysisVersion, generatedArtworkDir, dbFile, scanConcurrency } from "./config.js";
 import { appState, log } from "./state.js";
 import { db, upsertTrackStmt, readTrackScanStateStmt, deleteTrackByPathStmt, updateTrackPlayStatsStmt } from "./db.js";
 import { clamp, syncWorkerConnectionFromSettings, appendLog } from "./settings.js";
@@ -16,6 +16,25 @@ import type { TrackRecord, AudioAnalysis, PlaylistRecord, ScanProgress } from ".
 export const lastFmArtistTagsCache = new Map<string, string[]>();
 export const lastFmAlbumTagsCache = new Map<string, string[]>();
 export const musicBrainzArtistTagsCache = new Map<string, string[]>();
+export const lastFmTrackTagsCache = new Map<string, string[]>();
+
+// Fixed-size worker pool for the scan loop. `nextIndex++` is read+incremented
+// synchronously before the await, so task assignment is race-free on the
+// single-threaded event loop.
+export async function runParallel<T>(items: readonly T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
+  let nextIndex = 0;
+  const runnerCount = Math.max(1, Math.min(limit, items.length));
+  const runners = Array.from({ length: runnerCount }, async () => {
+    for (;;) {
+      const index = nextIndex++;
+      if (index >= items.length) {
+        return;
+      }
+      await worker(items[index]);
+    }
+  });
+  await Promise.all(runners);
+}
 
 export function isoWeekKey(now = new Date()): string {
   const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
@@ -246,10 +265,10 @@ export async function scanLibrary(
     level: "info",
     scope: "scan",
     message: "Scan started",
-    meta: { source: connection.baseUrl, discoveredFiles: discovered.length, scanLimit: scanLimit ?? null }
+    meta: { source: connection.baseUrl, discoveredFiles: discovered.length, scanLimit: scanLimit ?? null, concurrency: scanConcurrency }
   });
   onProgress?.({ scannedFiles: discovered.length, processedFiles: 0, updatedTracks: 0, errors: 0 });
-  for (const song of discovered) {
+  const processSong = async (song: (typeof discovered)[number]) => {
     const title = song.title ?? "Unknown Title";
     const artist = song.artist ?? "Unknown Artist";
     const album = song.album ?? "Unknown Album";
@@ -275,7 +294,7 @@ export async function scanLibrary(
       if (processed % 100 === 0 || processed === discovered.length) {
         onProgress?.({ scannedFiles: discovered.length, processedFiles: processed, updatedTracks: updated, errors });
       }
-      continue;
+      return;
     }
     try {
       const [musicBrainz, analyzedAudio, lastFmTags] = await Promise.all([
@@ -289,7 +308,7 @@ export async function scanLibrary(
           });
           return null;
         }),
-        fetchLastFmTags(appState.settings.lastFmApiKey, artist, title, album, { artistTags: lastFmArtistTagsCache, albumTags: lastFmAlbumTagsCache })
+        fetchLastFmTags(appState.settings.lastFmApiKey, artist, title, album, { trackTags: lastFmTrackTagsCache, artistTags: lastFmArtistTagsCache, albumTags: lastFmAlbumTagsCache })
       ]);
       const mergedYear = year ?? musicBrainz.year ?? null;
       const preservedAudio = existing
@@ -350,7 +369,10 @@ export async function scanLibrary(
         meta: { processedFiles: processed, scannedFiles: discovered.length, updatedTracks: updated, skippedTracks: skipped, errors }
       });
     }
-  }
+  };
+
+  await runParallel(discovered, scanConcurrency, (song) => processSong(song));
+
   // A limited (debug) scan only sees a subset of the library, so pruning un-discovered
   // tracks here would delete the rest of the library. Skip the prune when limited.
   if (stalePaths.length && !isLimitedScan) {

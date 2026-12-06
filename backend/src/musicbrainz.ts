@@ -1,15 +1,45 @@
-import { uniqueTags } from "./tags.js";
+import { normalizeTag, uniqueTags } from "./tags.js";
 import { createLogger } from "./logger.js";
 import { createRateLimiter } from "./rate-limiter.js";
+import { musicBrainzIntervalMs } from "./config.js";
+import { readPersistentJson, writePersistentJson, readPersistentTags, writePersistentTags } from "./tag-cache.js";
 
 const log = createLogger("musicbrainz");
-const rateLimit = createRateLimiter(1100);
+const rateLimit = createRateLimiter(musicBrainzIntervalMs);
 
 type MusicBrainzTagResult = {
   recordingTags: string[];
   artistTags: string[];
   year: number | null;
 };
+
+type RecordingCacheEntry = {
+  recordingTags: string[];
+  year: number | null;
+  artistMbid: string;
+};
+
+const musicBrainzHeaders = {
+  "User-Agent": "Sortify/0.1 ( self-hosted metadata enrich )"
+};
+
+// MusicBrainz recommends ~1 req/s; sustained scan bursts can trip their 503
+// rate-limit page. Back off and retry once before treating the call as failed.
+async function fetchMusicBrainzJson(url: string): Promise<Response> {
+  let response = await rateLimit(() => fetch(url, {
+    signal: AbortSignal.timeout(5000),
+    headers: musicBrainzHeaders
+  }));
+  if (response.status === 503) {
+    log.warn("musicbrainz rate limited (503), retrying after backoff", { url });
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    response = await rateLimit(() => fetch(url, {
+      signal: AbortSignal.timeout(5000),
+      headers: musicBrainzHeaders
+    }));
+  }
+  return response;
+}
 
 async function fetchMusicBrainzArtistTags(cache: Map<string, string[]>, artistMbid: string): Promise<string[]> {
   if (!artistMbid) {
@@ -18,14 +48,14 @@ async function fetchMusicBrainzArtistTags(cache: Map<string, string[]>, artistMb
   if (cache.has(artistMbid)) {
     return cache.get(artistMbid) ?? [];
   }
+  const persisted = readPersistentTags(`mb:artist:${artistMbid}`);
+  if (persisted) {
+    cache.set(artistMbid, persisted);
+    return persisted;
+  }
   const url = `https://musicbrainz.org/ws/2/artist/${encodeURIComponent(artistMbid)}?fmt=json&inc=tags`;
   try {
-    const response = await rateLimit(() => fetch(url, {
-      signal: AbortSignal.timeout(5000),
-      headers: {
-        "User-Agent": "Sortify/0.1 ( self-hosted metadata enrich )"
-      }
-    }));
+    const response = await fetchMusicBrainzJson(url);
     if (!response.ok) {
       cache.set(artistMbid, []);
       return [];
@@ -42,6 +72,7 @@ async function fetchMusicBrainzArtistTags(cache: Map<string, string[]>, artistMb
         .map((entry) => entry.name)
     );
     cache.set(artistMbid, tags);
+    writePersistentTags(`mb:artist:${artistMbid}`, tags);
     return tags;
   } catch (err) {
     log.warn("musicbrainz artist tags fetch failed", { artistMbid, err });
@@ -50,9 +81,27 @@ async function fetchMusicBrainzArtistTags(cache: Map<string, string[]>, artistMb
   }
 }
 
+function readRecordingCache(key: string): RecordingCacheEntry | null {
+  const parsed = readPersistentJson(key) as RecordingCacheEntry | null;
+  if (!parsed || !Array.isArray(parsed.recordingTags)) {
+    return null;
+  }
+  return parsed;
+}
+
 export async function fetchMusicBrainzTags(artist: string, title: string, cache: Map<string, string[]>): Promise<MusicBrainzTagResult> {
   if (!artist || !title) {
     return { recordingTags: [], artistTags: [], year: null };
+  }
+  const recordingKey = `mb:recording:${normalizeTag(artist)}::${normalizeTag(title)}`;
+  const cachedRecording = readRecordingCache(recordingKey);
+  if (cachedRecording) {
+    const artistTags = await fetchMusicBrainzArtistTags(cache, cachedRecording.artistMbid);
+    return {
+      recordingTags: cachedRecording.recordingTags,
+      artistTags,
+      year: cachedRecording.year
+    };
   }
   const query = new URLSearchParams({
     query: `recording:"${title}" AND artist:"${artist}"`,
@@ -62,13 +111,9 @@ export async function fetchMusicBrainzTags(artist: string, title: string, cache:
   });
   const url = `https://musicbrainz.org/ws/2/recording?${query.toString()}`;
   try {
-    const response = await rateLimit(() => fetch(url, {
-      signal: AbortSignal.timeout(5000),
-      headers: {
-        "User-Agent": "Sortify/0.1 ( self-hosted metadata enrich )"
-      }
-    }));
+    const response = await fetchMusicBrainzJson(url);
     if (!response.ok) {
+      log.warn("musicbrainz recording non-200", { status: response.status, artist, title });
       return { recordingTags: [], artistTags: [], year: null };
     }
     const payload = (await response.json()) as {
@@ -82,6 +127,8 @@ export async function fetchMusicBrainzTags(artist: string, title: string, cache:
     const recordings = payload.recordings ?? [];
     if (!recordings.length) {
       log.debug("musicbrainz no recordings found", { artist, title });
+      // Stable fact: no matching recording. Persist so we don't re-query every scan.
+      writePersistentJson(recordingKey, { recordingTags: [], year: null, artistMbid: "" });
       return { recordingTags: [], artistTags: [], year: null };
     }
     const rankedRecordings = [...recordings].sort((a, b) => {
@@ -112,11 +159,17 @@ export async function fetchMusicBrainzTags(artist: string, title: string, cache:
     );
     const artistMbid = sample[0]?.["artist-credit"]?.[0]?.artist?.id ?? "";
     const artistTags = await fetchMusicBrainzArtistTags(cache, artistMbid);
-    return {
+    const result: MusicBrainzTagResult = {
       recordingTags,
       artistTags,
       year: Number.isNaN(year) ? null : year
     };
+    writePersistentJson(recordingKey, {
+      recordingTags: result.recordingTags,
+      year: result.year,
+      artistMbid
+    });
+    return result;
   } catch (err) {
     log.warn("musicbrainz recording fetch failed", { artist, title, err });
     return { recordingTags: [], artistTags: [], year: null };

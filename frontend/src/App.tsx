@@ -114,7 +114,7 @@ type Settings = {
 };
 type ConfirmRefreshModal =
   | {
-      action: "analysis" | "playlists";
+      action: "scan" | "analysis" | "playlists";
       title: string;
       message: string;
       confirmLabel: string;
@@ -654,6 +654,15 @@ function App() {
       });
     });
 
+  const scanLibraryTracks = () =>
+    runAction("scan-library", async () => {
+      await persistSettings();
+      await callApi("/api/scan", {
+        method: "POST",
+        body: JSON.stringify(connectionPayload)
+      });
+    });
+
   const refreshPlaylists = () =>
     runAction("refresh-playlists", async () => {
       await persistSettings();
@@ -756,16 +765,23 @@ function App() {
     }
   };
 
-  const openRefreshConfirmation = (action: "analysis" | "playlists") => {
+  const openRefreshConfirmation = (action: "scan" | "analysis" | "playlists") => {
     setConfirmRefreshModal(
-      action === "analysis"
+      action === "scan"
         ? {
             action,
-            title: "Refresh analyzed tracks?",
-            message: "This will run a full scan and force audio analysis to run again for discovered tracks.",
-            confirmLabel: "Refresh analysis"
+            title: "Scan library?",
+            message: "Scans for new or changed tracks and only analyzes what is missing or outdated. Tracks that are already up to date are skipped, so this is quick.",
+            confirmLabel: "Scan library"
           }
-        : {
+        : action === "analysis"
+          ? {
+              action,
+              title: "Re-analyze everything?",
+              message: "Forces audio analysis and tag lookups to run again for the entire library, even tracks that are already up to date. This can take hours on a large library.",
+              confirmLabel: "Re-analyze everything"
+            }
+          : {
             action,
             title: "Refresh playlists?",
             message: "This will generate a fresh set of recommended playlists and apply them to Navidrome if syncing is configured.",
@@ -777,6 +793,10 @@ function App() {
   const confirmRefreshAction = async () => {
     const pendingAction = confirmRefreshModal?.action;
     setConfirmRefreshModal(null);
+    if (pendingAction === "scan") {
+      await scanLibraryTracks();
+      return;
+    }
     if (pendingAction === "analysis") {
       await refreshAnalyzedTracks();
       return;
@@ -1131,11 +1151,19 @@ function App() {
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
               <button
+                className="ghost-button"
+                onClick={() => openRefreshConfirmation("scan")}
+                disabled={!hasSubsonicConnection || busyAction !== null}
+                title="Scan for new or changed tracks (skips up-to-date tracks)"
+              >
+                {busyAction === "scan-library" ? "Scanning…" : "Scan library"}
+              </button>
+              <button
                 className="ghost-button icon-button"
                 onClick={() => openRefreshConfirmation("analysis")}
                 disabled={!hasSubsonicConnection || busyAction !== null}
-                aria-label="Force refresh analysis"
-                title="Force refresh analysis"
+                aria-label="Re-analyze everything"
+                title="Re-analyze everything (full library)"
               >
                 {busyAction === "refresh-analysis" ? "…" : "↻"}
               </button>

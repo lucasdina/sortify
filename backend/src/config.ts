@@ -55,6 +55,9 @@ export const audioAnalysisVersion = "audio-v2";
 export const audioAnalysisEnabled = process.env.AUDIO_ANALYSIS_ENABLED !== "false";
 export const audioAnalysisSampleSeconds = Math.max(30, Math.min(180, Number(process.env.AUDIO_ANALYSIS_SAMPLE_SECONDS ?? 90)));
 export const audioAnalysisTimeoutMs = Math.max(10_000, Math.min(90_000, Number(process.env.AUDIO_ANALYSIS_TIMEOUT_MS ?? 25_000)));
+export const scanConcurrency = Math.max(1, Math.min(32, Number(process.env.SORTIFY_SCAN_CONCURRENCY ?? 12)));
+export const musicBrainzIntervalMs = Math.max(100, Math.min(2000, Number(process.env.SORTIFY_MB_INTERVAL_MS ?? 250)));
+export const lastFmIntervalMs = Math.max(100, Math.min(2000, Number(process.env.SORTIFY_LASTFM_INTERVAL_MS ?? 250)));
 export const encryptedSettingPrefix = "enc-v1";
 
 export const defaultSettings: AppSettings = {

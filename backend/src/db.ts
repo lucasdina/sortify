@@ -54,6 +54,11 @@ CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS tag_cache (
+  key TEXT PRIMARY KEY,
+  tags_json TEXT NOT NULL,
+  fetched_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS playlist_snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   playlist_id INTEGER NOT NULL,
@@ -206,6 +211,12 @@ VALUES (?, ?, ?, ?, ?, ?)
 `);
 export const readPlaylistTrackIdsStmt = db.prepare(`
 SELECT track_id FROM playlist_tracks WHERE playlist_id = ? ORDER BY position
+`);
+export const getTagCacheStmt = db.prepare("SELECT tags_json FROM tag_cache WHERE key = ?");
+export const setTagCacheStmt = db.prepare(`
+INSERT INTO tag_cache (key, tags_json, fetched_at)
+VALUES (?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET tags_json = excluded.tags_json, fetched_at = excluded.fetched_at
 `);
 export const readAllSettingsStmt = db.prepare("SELECT key, value FROM app_settings");
 export const upsertSettingStmt = db.prepare(`
