@@ -10,9 +10,9 @@ import { getManagedPlaylistNamesBySlug, refreshRecommendedPlaylists, syncSubsoni
 import { audioFeaturesFromTrack, resolveConnection, deleteGeneratedArtworkFile, extractSubsonicSongId, hashText } from "../scan.js";
 import { uploadNavidromePlaylistArtwork, subsonicRequest, navidromeLogin, type SubsonicConnection } from "../subsonic-client.js";
 import { buildTrackFilterWhere, syncablePathClause } from "../track-filter.js";
-import { generateCandidates, tagsFromTrack, audioVectorFromTrack, type PlaylistCandidate } from "../playlist-generator.js";
+import { generateCandidates, tagsFromTrack, audioVectorFromTrack, scoreTracksAgainstSeeds, type PlaylistCandidate } from "../playlist-generator.js";
 import { renderPlaylistArtwork, sanitizeFilename } from "../artwork-renderer.js";
-import { normalizeTag } from "../tags.js";
+import { normalizeTag, tagWeight } from "../tags.js";
 import type { TrackRecord, PlaylistRecord, AudioAnalysis } from "../types.js";
 
 const router = express.Router();
@@ -208,6 +208,7 @@ router.post("/api/playlists/:id/refresh", async (req, res) => {
     year: track.year,
     tags_json: track.tags_json,
     audio_features_json: track.audio_features_json,
+    audio_vector_json: track.audio_vector_json,
     play_count: track.play_count,
     favorite: track.favorite,
     tags: tagsFromTrack(track)
@@ -216,6 +217,25 @@ router.post("/api/playlists/:id/refresh", async (req, res) => {
   if (existing.filter_json) {
     let filters: Record<string, unknown> = {};
     try { filters = JSON.parse(existing.filter_json) as Record<string, unknown>; } catch { /* ignore */ }
+    let radioSeedIds: number[] = [];
+    try {
+      radioSeedIds = (JSON.parse(existing.seeds_json || "[]") as unknown[]).filter((v): v is number => Number.isInteger(v) && (v as number) > 0);
+    } catch { radioSeedIds = []; }
+    let radioSeedRows: RadioSeedRow[] = [];
+    if (radioSeedIds.length > 0) {
+      radioSeedRows = loadRadioSeeds(radioSeedIds);
+      if (radioSeedRows.length > 0) {
+        // Re-derive the filter from the current seeds so radio playlists heal
+        // on refresh: playlists created by the previous logic (which could
+        // fall back to era tags like "2020s") get a proper genre filter
+        // without needing their seeds re-saved.
+        const derived = pickRadioFilter(radioSeedRows, appState.settings.maxTracksPerPlaylist);
+        filters = derived.filters;
+        const description = radioSeedDescription(derived.filters, radioSeedRows.length);
+        db.prepare("UPDATE playlists SET filter_json = ?, description = ? WHERE id = ?")
+          .run(JSON.stringify(derived.filters), description, id);
+      }
+    }
     const filterPool = enrichedTracks.filter((track) => {
       if (Array.isArray(filters.selectedTags) && (filters.selectedTags as string[]).length > 0) {
         const needles = (filters.selectedTags as string[]).map((t) => String(t).toLowerCase());
@@ -263,16 +283,19 @@ router.post("/api/playlists/:id/refresh", async (req, res) => {
       }
       return true;
     });
-    const poolIds = filterPool.slice(0, appState.settings.maxTracksPerPlaylist).map((t) => t.id);
-    let radioSeedIds: number[] = [];
-    try {
-      radioSeedIds = (JSON.parse(existing.seeds_json || "[]") as unknown[]).filter((v): v is number => Number.isInteger(v) && (v as number) > 0);
-    } catch { radioSeedIds = []; }
-    if (radioSeedIds.length > 0) {
-      const seen = new Set<number>(radioSeedIds);
-      newTrackIds = [...radioSeedIds, ...poolIds.filter((trackId) => !seen.has(trackId))].slice(0, appState.settings.maxTracksPerPlaylist);
+    if (radioSeedRows.length > 0) {
+      const seedSet = new Set<number>(radioSeedRows.map((seed) => seed.id));
+      const rankedPool = scoreTracksAgainstSeeds(radioSeedRows, filterPool.filter((track) => !seedSet.has(track.id)))
+        .sort((a, b) => b.score - a.score || a.id - b.id);
+      newTrackIds = [...radioSeedIds.filter((trackId) => seedSet.has(trackId)), ...rankedPool.map((row) => row.id)].slice(0, appState.settings.maxTracksPerPlaylist);
     } else {
-      newTrackIds = poolIds;
+      const poolIds = filterPool.slice(0, appState.settings.maxTracksPerPlaylist).map((t) => t.id);
+      if (radioSeedIds.length > 0) {
+        const seen = new Set<number>(radioSeedIds);
+        newTrackIds = [...radioSeedIds, ...poolIds.filter((trackId) => !seen.has(trackId))].slice(0, appState.settings.maxTracksPerPlaylist);
+      } else {
+        newTrackIds = poolIds;
+      }
     }
     if (existing.fewest_listens_priority && newTrackIds.length > 0) {
       const pcRows = db.prepare(`SELECT id, play_count FROM tracks WHERE id IN (${newTrackIds.map(() => "?").join(",")})`).all(...newTrackIds) as Array<{ id: number; play_count: number }>;
@@ -445,6 +468,7 @@ type RadioSeedRow = {
   artist: string | null;
   tags_json: string;
   audio_features_json: string;
+  audio_vector_json: string;
   year: number | null;
 };
 
@@ -477,28 +501,70 @@ function parseSeedFeature(audioFeaturesJson: string, field: "bpm" | "energy"): n
   }
 }
 
-function deriveRadioFilter(seeds: RadioSeedRow[]): Record<string, unknown> {
-  const filters: Record<string, unknown> = {};
-  // Tags present in every seed first; otherwise tags in at least half the seeds.
+/**
+ * Candidate tag sets for a radio playlist, strongest first. Low-signal tags
+ * (era/decade/year and tempo labels — tagWeight < 1) are excluded, so a seed
+ * set that only shares meta tags (e.g. "2020s") does not turn the playlist
+ * into a year filter. The strongest two-tag set is tried first, then the
+ * single strongest tag; pickRadioFilter falls back to a ranges-only filter
+ * when the pools are too small.
+ */
+function radioTagCandidates(seeds: RadioSeedRow[]): string[][] {
   const tagCounts = new Map<string, number>();
   for (const seed of seeds) {
     for (const tag of parseSeedTags(seed.tags_json)) {
+      if (tagWeight(tag) < 1) {
+        continue;
+      }
       tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
     }
   }
-  const seedCount = seeds.length;
-  let tagPool = [...tagCounts.entries()].filter(([, count]) => count === seedCount);
-  if (tagPool.length === 0) {
-    tagPool = [...tagCounts.entries()]
-      .filter(([, count]) => count >= Math.ceil(seedCount / 2))
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 6);
+  const topTags = [...tagCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 2)
+    .map(([tag]) => tag);
+  if (topTags.length === 0) {
+    return [];
   }
-  if (tagPool.length === 0) {
-    tagPool = [...tagCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3);
+  return topTags.length === 2 ? [topTags, [topTags[0]]] : [topTags];
+}
+
+/**
+ * Derive the track filter for a radio playlist. Tries the strongest candidate
+ * tag sets (ANDed, matching buildTrackFilterWhere semantics) until one leaves
+ * enough syncable tracks to fill the playlist; remembers the best smaller
+ * pool as a fallback, and ends at a ranges-only filter (the previous behavior
+ * for untagged seeds).
+ */
+function pickRadioFilter(seeds: RadioSeedRow[], minPoolSize: number): { filters: Record<string, unknown>; poolCount: number } {
+  const poolCountFor = (filters: Record<string, unknown>): number => {
+    const { where, params } = buildTrackFilterWhere(filters);
+    return (db
+      .prepare(`SELECT COUNT(*) AS count FROM tracks WHERE ${where} AND ${syncablePathClause()}`)
+      .get(...params) as { count: number }).count;
+  };
+  let fallback: { filters: Record<string, unknown>; poolCount: number } | null = null;
+  for (const tagSet of radioTagCandidates(seeds)) {
+    const filters = deriveRadioFilter(seeds, tagSet);
+    const poolCount = poolCountFor(filters);
+    if (poolCount >= minPoolSize) {
+      return { filters, poolCount };
+    }
+    if (poolCount >= 5 && (fallback === null || poolCount > fallback.poolCount)) {
+      fallback = { filters, poolCount };
+    }
   }
-  if (tagPool.length > 0) {
-    filters.selectedTags = tagPool.map(([tag]) => tag);
+  if (fallback !== null) {
+    return fallback;
+  }
+  const filters = deriveRadioFilter(seeds, []);
+  return { filters, poolCount: poolCountFor(filters) };
+}
+
+function deriveRadioFilter(seeds: RadioSeedRow[], tagSet: string[]): Record<string, unknown> {
+  const filters: Record<string, unknown> = {};
+  if (tagSet.length > 0) {
+    filters.selectedTags = tagSet;
   }
   const bpms = seeds
     .map((seed) => parseSeedFeature(seed.audio_features_json, "bpm"))
@@ -533,7 +599,7 @@ function radioSeedDescription(filters: Record<string, unknown>, seedCount: numbe
 function loadRadioSeeds(seedIds: number[]): RadioSeedRow[] {
   const placeholders = seedIds.map(() => "?").join(",");
   return db
-    .prepare(`SELECT id, title, artist, tags_json, audio_features_json, year FROM tracks WHERE id IN (${placeholders})`)
+    .prepare(`SELECT id, title, artist, tags_json, audio_features_json, audio_vector_json, year FROM tracks WHERE id IN (${placeholders})`)
     .all(...seedIds) as RadioSeedRow[];
 }
 
@@ -558,16 +624,19 @@ router.post("/api/playlists/radio", async (req, res) => {
     res.status(400).json({ error: "No valid seed tracks found in the library" });
     return;
   }
-  const filters = deriveRadioFilter(seeds);
+  const { filters, poolCount } = pickRadioFilter(seeds, appState.settings.maxTracksPerPlaylist);
   const now = new Date().toISOString();
   const slug = `radio-${sanitizeSlug(name)}-${Date.now().toString(36)}`;
   const description = radioSeedDescription(filters, seeds.length);
   const { where, params } = buildTrackFilterWhere(filters);
-  const matchRows = db
-    .prepare(`SELECT id FROM tracks WHERE ${where} AND ${syncablePathClause()} ORDER BY RANDOM() LIMIT ?`)
-    .all(...params, appState.settings.maxTracksPerPlaylist * 2) as Array<{ id: number }>;
+  const poolRows = db
+    .prepare(`SELECT id, tags_json, audio_vector_json FROM tracks WHERE ${where} AND ${syncablePathClause()}`)
+    .all(...params) as Array<{ id: number; tags_json: string; audio_vector_json: string }>;
   const seedSet = new Set(seeds.map((seed) => seed.id));
-  const trackIds = [...seedTrackIds.filter((id) => seedSet.has(id)), ...matchRows.map((row) => row.id).filter((id) => !seedSet.has(id))].slice(0, appState.settings.maxTracksPerPlaylist);
+  const rankedPool = scoreTracksAgainstSeeds(seeds, poolRows)
+    .filter((row) => !seedSet.has(row.id))
+    .sort((a, b) => b.score - a.score || a.id - b.id);
+  const trackIds = [...seedTrackIds.filter((id) => seedSet.has(id)), ...rankedPool.map((row) => row.id)].slice(0, appState.settings.maxTracksPerPlaylist);
   if (trackIds.length < 5) {
     res.status(422).json({ error: "Too few tracks match these seeds — try adding more seeds" });
     return;
@@ -600,7 +669,7 @@ router.post("/api/playlists/radio", async (req, res) => {
     level: "info",
     scope: "playlist",
     message: "Radio playlist created",
-    meta: { id: playlistId, name, seeds: seeds.length, tracks: trackIds.length }
+    meta: { id: playlistId, name, seeds: seeds.length, tracks: trackIds.length, pool: poolCount }
   });
   const connection = resolveConnection(req.body?.connection ?? req.body);
   if (connection) {
@@ -632,7 +701,7 @@ router.put("/api/playlists/:id/seeds", (req, res) => {
     res.status(400).json({ error: "No valid seed tracks found in the library" });
     return;
   }
-  const filters = deriveRadioFilter(seeds);
+  const { filters } = pickRadioFilter(seeds, appState.settings.maxTracksPerPlaylist);
   const description = radioSeedDescription(filters, seeds.length);
   db.prepare("UPDATE playlists SET filter_json = ?, seeds_json = ?, description = ?, updated_at = ? WHERE id = ?")
     .run(JSON.stringify(filters), JSON.stringify(seeds.map((seed) => seed.id)), description, new Date().toISOString(), id);

@@ -67,6 +67,30 @@ export function audioFeaturesFromTrack(track: { audio_features_json: string }): 
   }
 }
 
+/**
+ * Score tracks by similarity to a set of seed tracks: weighted tag overlap
+ * (78%) plus audio-feature vector similarity (22%) — the same weights the
+ * weekly artist-seed path uses. Radio playlists use this to fill the
+ * playlist with the closest matches to the seeds instead of an arbitrary
+ * sample from the filter pool.
+ */
+export function scoreTracksAgainstSeeds(
+  seeds: Array<{ id: number; tags_json: string; audio_vector_json: string }>,
+  tracks: Array<{ id: number; tags_json: string; audio_vector_json: string }>
+): Array<{ id: number; score: number }> {
+  const seedTags = uniqueTags(seeds.flatMap((seed) => tagsFromTrack(seed)).filter((tag) => isPrimaryClusterTag(tag)));
+  const seedAudioVector = averageAudioVector(
+    seeds.map((seed) => seed.id),
+    new Map<number, number[]>(seeds.map((seed): [number, number[]] => [seed.id, audioVectorFromTrack(seed)]))
+  );
+  return tracks.map((track) => ({
+    id: track.id,
+    score:
+      cosineScore(tagsFromTrack(track), seedTags) * 0.78 +
+      cosineNumberScore(audioVectorFromTrack(track), seedAudioVector) * 0.22
+  }));
+}
+
 function parseCamelotKey(camelot: string | null | undefined): { number: number; letter: string } | null {
   if (!camelot) return null;
   const match = camelot.match(/^(\d{1,2})([AB])$/i);
