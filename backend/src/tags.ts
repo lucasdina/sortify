@@ -40,14 +40,29 @@ export function normalizeTag(value: string): string {
     .replace(/\s+/g, " ");
 }
 
+const wordBoundaryCache = new Map<string, RegExp>();
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function hasWholeWord(tag: string, word: string): boolean {
+  let pattern = wordBoundaryCache.get(word);
+  if (!pattern) {
+    pattern = new RegExp(`(^|[^a-z0-9&/])${escapeRegExp(word)}($|[^a-z0-9&/])`);
+    wordBoundaryCache.set(word, pattern);
+  }
+  return pattern.test(tag);
+}
+
 export function buildTagStems(tags: string[]): Map<string, string> {
-  const sorted = [...new Set(tags)].sort((a, b) => a.length - b.length);
+  const sorted = [...new Set(tags)].sort((a, b) => a.length - b.length || a.localeCompare(b));
   const stems = new Map<string, string>();
   for (const tag of sorted) {
     let stem = tag;
     for (const candidate of sorted) {
       if (candidate.length >= tag.length) break;
-      if (tag.includes(candidate) && candidate.length >= 3) {
+      if (candidate.length >= 3 && tag.includes(candidate) && hasWholeWord(tag, candidate)) {
         stem = candidate;
         break;
       }
@@ -55,6 +70,141 @@ export function buildTagStems(tags: string[]): Map<string, string> {
     stems.set(tag, stem);
   }
   return stems;
+}
+
+/**
+ * Tags that describe mood, key, tempo, production, or origin rather than a
+ * musical genre. They can never anchor a weekly tag cluster — historically the
+ * most frequent tags were dominated by these, producing sets like
+ * "Major Key & Bright" or "Chill & Laid Back". Extend as new non-genre tags
+ * appear in the library.
+ */
+export const NON_ANCHOR_TAGS = new Set([
+  // key / theory
+  "major key",
+  "minor key",
+  // tempo
+  "fast",
+  "slow",
+  "upbeat",
+  "fast tempo",
+  "slow tempo",
+  "high tempo",
+  "mid tempo",
+  "low tempo",
+  // mood / energy / texture
+  "bright",
+  "dark",
+  "chill",
+  "chilly",
+  "energetic",
+  "energy",
+  "high energy",
+  "laid back",
+  "melancholic",
+  "driving",
+  "mellow",
+  "moody",
+  "calm",
+  "gentle",
+  "warm",
+  "organic",
+  "textural",
+  "positive",
+  "euphoric",
+  "uplifting",
+  "groove",
+  "danceable",
+  "soothing",
+  "atmospheric",
+  "dreamy",
+  "cinematic",
+  "epic",
+  "intense",
+  "happy",
+  "sad",
+  "lively",
+  "feel good",
+  "relaxing",
+  "nostalgic",
+  "anthemic",
+  "soulful",
+  "smooth",
+  "party",
+  // activity / production
+  "dance",
+  "club",
+  "workout",
+  "acoustic",
+  "live",
+  "instrumental",
+  "cover",
+  "remix",
+  "rarity",
+  "demo",
+  // umbrella descriptor too broad to define a set (subgenres anchor their own)
+  "electronic",
+  // performer descriptors
+  "singers",
+  "singer",
+  "vocalist",
+  "vocalists",
+  "male vocalists",
+  "female vocalists",
+  "actors",
+  "actresses",
+  "guitarist",
+  "guitarists",
+  "band",
+  "bands",
+  // region / language / origin
+  "american",
+  "canadian",
+  "australian",
+  "new zealand",
+  "aotearoa",
+  "british",
+  "english",
+  "scottish",
+  "irish",
+  "german",
+  "french",
+  "italian",
+  "spanish",
+  "latin",
+  "uk",
+  "usa",
+  "mexican",
+  "brazilian",
+  "indian",
+  "japanese",
+  "korean",
+  "chinese",
+  "russian",
+  "arabic",
+  "hindi",
+  "african",
+  "european",
+  "europe",
+  "america"
+]);
+
+/**
+ * Whether a stem may anchor a weekly tag cluster. Genres pass; mood/key/
+ * tempo/origin descriptors, decades, and digit-bearing junk tags
+ * ("2008 universal fire victim") do not.
+ */
+export function isGenreAnchorTag(tag: string): boolean {
+  if (!tag || lowSignalTags.has(tag) || isDecadeTag(tag) || NON_ANCHOR_TAGS.has(tag)) {
+    return false;
+  }
+  if (/\d/.test(tag)) {
+    return false;
+  }
+  if (/ key$/.test(tag)) {
+    return false;
+  }
+  return true;
 }
 
 export function uniqueTags(tags: string[]): string[] {

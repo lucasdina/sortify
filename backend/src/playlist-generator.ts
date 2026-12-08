@@ -1,4 +1,4 @@
-import { isPrimaryClusterTag, normalizeTag, tagWeight, uniqueTags, buildTagStems } from "./tags.js";
+import { isGenreAnchorTag, isPrimaryClusterTag, normalizeTag, tagWeight, uniqueTags, buildTagStems } from "./tags.js";
 
 export type PlaylistCandidate = {
   name: string;
@@ -421,7 +421,8 @@ function rerankTrackPoolForPlaylist(
   playCountByTrackId: Map<number, number>,
   favoriteByTrackId: Map<number, boolean>,
   maxPlayCount: number,
-  fewestListensPriority = false
+  fewestListensPriority = false,
+  diversityScale = 1
 ): number[] {
   const uniqueTrackIds = [...new Set(trackIds)];
   if (!uniqueTrackIds.length) {
@@ -470,7 +471,7 @@ function rerankTrackPoolForPlaylist(
         }
         const score = fewestListensPriority
           ? tagScore * 0.14 + audioScore * 0.1 + noveltyScore * 0.56 + sourceScore * 0.08 + favoriteBonus * 0.5 - redundancyPenalty * 0.08
-          : tagScore * 0.46 + audioScore * 0.24 + noveltyScore * 0.16 + sourceScore * 0.14 + favoriteBonus - redundancyPenalty * 0.18;
+          : tagScore * 0.46 + audioScore * 0.24 + noveltyScore * 0.16 * diversityScale + sourceScore * 0.14 + favoriteBonus - redundancyPenalty * 0.18 * diversityScale;
         if (score > bestScore) {
           bestScore = score;
           bestTrackId = trackId;
@@ -661,16 +662,31 @@ export async function generateCandidates(
       tagHistogram.set(stem, (tagHistogram.get(stem) ?? 0) + 1);
     }
   }
+  // Per-track stem set: anchor logic works on the whole stem family
+  // ("country" covers "classic country", "country rock", ...), not just the
+  // literal tag string.
+  const stemTagsByTrackId = new Map<number, Set<string>>();
+  const emptyTagSet = new Set<string>();
+  for (const [trackId, primaryTags] of primaryTagsByTrackId) {
+    stemTagsByTrackId.set(trackId, new Set(primaryTags.map((tag) => tagStems.get(tag) ?? tag)));
+  }
   const random = seededRandom(hashSeed(`${generationKey}:candidates`));
+  // Weekly cluster anchors must be real genres: non-genre tags (mood, key,
+  // tempo, origin) can never win, and an anchor needs at least 1% of the
+  // library behind it so its seed pool has real depth.
+  const anchorMinCount = Math.max(4, Math.ceil(enriched.length * 0.01));
   const topClusterTags = [...tagHistogram.entries()]
-    .filter(([, count]) => count >= 4)
+    .filter(([tag, count]) => count >= anchorMinCount && isGenreAnchorTag(tag))
     .sort((a, b) => b[1] - a[1])
     .slice(0, 24)
     .sort(() => random() - 0.5)
     .slice(0, 16)
     .map(([tag]) => tag);
   for (const primaryTag of topClusterTags) {
-    const seedTracks = enriched.filter((track) => (primaryTagsByTrackId.get(track.id) ?? []).includes(primaryTag));
+    // Anchor family: every track whose tags collapse to this stem, not just
+    // the literal tag string (the literal filter left most of the family
+    // out of the seed entirely).
+    const seedTracks = enriched.filter((track) => (stemTagsByTrackId.get(track.id) ?? emptyTagSet).has(primaryTag));
     if (seedTracks.length < 8) {
       continue;
     }
@@ -693,7 +709,9 @@ export async function generateCandidates(
       seedTracks.map((track) => track.id),
       audioVectorByTrackId
     );
-    const ranked = [...enriched]
+    // Cohesion floor: rank only inside the anchor family, so a "Metal" set
+    // cannot drift into pop just because a pop track shares one centroid tag.
+    const ranked = seedTracks
       .map((track) => ({
         id: track.id,
         score: (() => {
@@ -717,7 +735,8 @@ export async function generateCandidates(
         playCountByTrackId,
         favoriteByTrackId,
         maxPlayCount,
-        fewestListensPriorityFor(`cluster-${slugify(primaryTag)}`)
+        fewestListensPriorityFor(`cluster-${slugify(primaryTag)}`),
+        0.25 // tag-anchored set: keep genre cohesion; artist caps do the diversifying
       );
     if (pooled.length < 16) {
       continue;
@@ -864,7 +883,7 @@ export async function generateCandidates(
     for (const genre of genreTagsForDecade.slice(0, 3)) {
       const seed = enriched.filter((track) => {
         const tags = primaryTagsByTrackId.get(track.id) ?? [];
-        return tags.includes(decade) && tags.includes(genre);
+        return tags.includes(decade) && (stemTagsByTrackId.get(track.id) ?? emptyTagSet).has(genre);
       });
       if (seed.length < 6) continue;
       const centroid = uniqueTags([decade, genre, ...seed.flatMap((track) => track.tags).slice(0, 6)]).slice(0, 6);
