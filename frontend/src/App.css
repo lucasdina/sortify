@@ -1302,17 +1302,42 @@ button:disabled {
 }
 
 @media (max-width: 760px) {
+  /* The desktop shell is a fixed 100vh frame with internally scrolling
+     panels. On narrow screens the stacked header/controls eat the viewport,
+     leaving the playlists panel a few dozen pixels tall. Let the page flow
+     and scroll like a normal document instead. */
   .layout {
     padding: 1.25rem 1rem 2rem;
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+
+  .content-grid {
+    flex: none;
+  }
+
+  .content-grid .panel-content {
+    flex: none;
+    overflow-y: visible;
+  }
+
+  .filterRow {
+    flex-wrap: wrap;
+  }
+
+  .filterSearchField,
+  .tagInputWrap {
+    flex: 1 1 100%;
+  }
+
+  .filterInputSmall {
+    flex: 1 1 calc(50% - 0.25rem);
+    max-width: calc(50% - 0.25rem);
   }
 
   .app-header,
   .primary-top {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .panel-header-actions {
     flex-direction: column;
     align-items: stretch;
   }
@@ -1322,9 +1347,18 @@ button:disabled {
     gap: 0.55rem;
   }
 
+  /* Keep the playlist icon buttons in one right-aligned cluster on their own
+     row under the name, instead of one button per row. */
   .playlistTopRow {
-    flex-direction: column;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
     gap: 0.45rem;
+  }
+
+  .playlistTopRow > div {
+    flex: 1 1 100%;
+    padding-right: 0;
   }
 
   .playlistCard {
@@ -1342,16 +1376,9 @@ button:disabled {
     aspect-ratio: 1 / 1;
   }
 
-  .playlistTopRow {
-    flex-wrap: wrap;
-  }
-
-  .playlistTopRow > div {
-    padding-right: 0;
-  }
-
   .playlistRefreshBtn,
   .playlistPinBtn,
+  .playlistFewestBtn,
   .playlistDeleteBtn {
     position: static;
   }

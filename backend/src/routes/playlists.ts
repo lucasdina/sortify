@@ -229,7 +229,7 @@ router.post("/api/playlists/:id/refresh", async (req, res) => {
         // on refresh: playlists created by the previous logic (which could
         // fall back to era tags like "2020s") get a proper genre filter
         // without needing their seeds re-saved.
-        const derived = pickRadioFilter(radioSeedRows, appState.settings.maxTracksPerPlaylist);
+        const derived = await pickRadioFilter(radioSeedRows, appState.settings.maxTracksPerPlaylist);
         filters = derived.filters;
         const description = radioSeedDescription(derived.filters, radioSeedRows.length);
         db.prepare("UPDATE playlists SET filter_json = ?, description = ? WHERE id = ?")
@@ -502,14 +502,16 @@ function parseSeedFeature(audioFeaturesJson: string, field: "bpm" | "energy"): n
 }
 
 /**
- * Candidate tag sets for a radio playlist, strongest first. Low-signal tags
- * (era/decade/year and tempo labels — tagWeight < 1) are excluded, so a seed
- * set that only shares meta tags (e.g. "2020s") does not turn the playlist
- * into a year filter. The strongest two-tag set is tried first, then the
- * single strongest tag; pickRadioFilter falls back to a ranges-only filter
- * when the pools are too small.
+ * Candidate filter tags for a radio playlist, ordered by distinctiveness.
+ * Low-signal tags (era/decade/year and tempo labels — tagWeight < 1) are
+ * excluded, so a seed set that only shares meta tags (e.g. "2020s") does not
+ * turn the playlist into a year filter. Each shared tag (present in >= 2
+ * seeds) is scored by seed coverage and down-weighted by its share of the
+ * whole library, so a rare shared tag (e.g. "jungle") beats a ubiquitous
+ * shared mood tag (e.g. "bright" or "dark"). Ties are broken by tag name so
+ * the selection is deterministic.
  */
-function radioTagCandidates(seeds: RadioSeedRow[]): string[][] {
+async function radioTagCandidates(seeds: RadioSeedRow[]): Promise<string[]> {
   const tagCounts = new Map<string, number>();
   for (const seed of seeds) {
     for (const tag of parseSeedTags(seed.tags_json)) {
@@ -519,24 +521,38 @@ function radioTagCandidates(seeds: RadioSeedRow[]): string[][] {
       tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
     }
   }
-  const topTags = [...tagCounts.entries()]
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .slice(0, 2)
-    .map(([tag]) => tag);
-  if (topTags.length === 0) {
+  const shared = [...tagCounts.entries()].filter(([, count]) => count >= 2);
+  if (shared.length === 0) {
     return [];
   }
-  return topTags.length === 2 ? [topTags, [topTags[0]]] : [topTags];
+  const total = (db.prepare("SELECT COUNT(*) AS n FROM tracks").get() as { n: number }).n;
+  const freq = new Map<string, number>();
+  if (total > 0) {
+    const rows = db
+      .prepare(`SELECT je.value AS tag, COUNT(*) AS n FROM tracks, json_each(tracks.tags_json) je WHERE je.value IN (${shared.map(() => "?").join(",")}) GROUP BY je.value`)
+      .all(...shared.map(([tag]) => tag)) as Array<{ tag: string; n: number }>;
+    for (const row of rows) {
+      freq.set(row.tag, row.n);
+    }
+  }
+  return shared
+    .map(([tag, count]) => {
+      const share = total > 0 ? (freq.get(tag) ?? 0) / total : 0;
+      const score = (count / seeds.length) * tagWeight(tag) * (1 / (1 + share * 20));
+      return { tag, score };
+    })
+    .sort((a, b) => b.score - a.score || a.tag.localeCompare(b.tag))
+    .map(({ tag }) => tag);
 }
 
 /**
- * Derive the track filter for a radio playlist. Tries the strongest candidate
- * tag sets (ANDed, matching buildTrackFilterWhere semantics) until one leaves
- * enough syncable tracks to fill the playlist; remembers the best smaller
- * pool as a fallback, and ends at a ranges-only filter (the previous behavior
- * for untagged seeds).
+ * Derive the track filter for a radio playlist. Candidate tags are ranked by
+ * distinctiveness, and tag pairs are tried in that order until one leaves a
+ * pool that can fill the playlist — e.g. "jungle AND drum & bass" instead of a
+ * generic mood pair like "bright AND dark". Falls back to the strongest single
+ * tag, then to a ranges-only filter (the previous behavior for untagged seeds).
  */
-function pickRadioFilter(seeds: RadioSeedRow[], minPoolSize: number): { filters: Record<string, unknown>; poolCount: number } {
+async function pickRadioFilter(seeds: RadioSeedRow[], minPoolSize: number): Promise<{ filters: Record<string, unknown>; poolCount: number }> {
   const poolCountFor = (filters: Record<string, unknown>): number => {
     const { where, params } = buildTrackFilterWhere(filters);
     return (db
@@ -544,14 +560,32 @@ function pickRadioFilter(seeds: RadioSeedRow[], minPoolSize: number): { filters:
       .get(...params) as { count: number }).count;
   };
   let fallback: { filters: Record<string, unknown>; poolCount: number } | null = null;
-  for (const tagSet of radioTagCandidates(seeds)) {
-    const filters = deriveRadioFilter(seeds, tagSet);
+  const consider = (filters: Record<string, unknown>): { filters: Record<string, unknown>; poolCount: number } | null => {
     const poolCount = poolCountFor(filters);
     if (poolCount >= minPoolSize) {
       return { filters, poolCount };
     }
     if (poolCount >= 5 && (fallback === null || poolCount > fallback.poolCount)) {
       fallback = { filters, poolCount };
+    }
+    return null;
+  };
+  const topTags = (await radioTagCandidates(seeds)).slice(0, 4);
+  // Pairs are tried in ranked order; the first pair whose pool can fill the
+  // playlist wins (e.g. "jungle AND drum & bass" over "jungle AND breakcore"
+  // when the breakcore pool is too small).
+  for (let i = 0; i < topTags.length; i++) {
+    for (let j = i + 1; j < topTags.length; j++) {
+      const result = consider(deriveRadioFilter(seeds, [topTags[i], topTags[j]]));
+      if (result !== null) {
+        return result;
+      }
+    }
+  }
+  for (const tag of topTags) {
+    const result = consider(deriveRadioFilter(seeds, [tag]));
+    if (result !== null) {
+      return result;
     }
   }
   if (fallback !== null) {
@@ -615,8 +649,8 @@ router.post("/api/playlists/radio", async (req, res) => {
     res.status(400).json({ error: "A playlist name (max 80 characters) is required" });
     return;
   }
-  if (seedTrackIds.length < 1 || seedTrackIds.length > 12) {
-    res.status(400).json({ error: "Select between 1 and 12 seed tracks" });
+  if (seedTrackIds.length < 1 || seedTrackIds.length > 40) {
+    res.status(400).json({ error: "Select between 1 and 40 seed tracks" });
     return;
   }
   const seeds = loadRadioSeeds(seedTrackIds);
@@ -624,7 +658,7 @@ router.post("/api/playlists/radio", async (req, res) => {
     res.status(400).json({ error: "No valid seed tracks found in the library" });
     return;
   }
-  const { filters, poolCount } = pickRadioFilter(seeds, appState.settings.maxTracksPerPlaylist);
+  const { filters, poolCount } = await pickRadioFilter(seeds, appState.settings.maxTracksPerPlaylist);
   const now = new Date().toISOString();
   const slug = `radio-${sanitizeSlug(name)}-${Date.now().toString(36)}`;
   const description = radioSeedDescription(filters, seeds.length);
@@ -678,7 +712,7 @@ router.post("/api/playlists/radio", async (req, res) => {
   res.json({ ok: true, id: playlistId, name, slug, seedCount: seeds.length, trackCount: trackIds.length });
 });
 
-router.put("/api/playlists/:id/seeds", (req, res) => {
+router.put("/api/playlists/:id/seeds", async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isFinite(id)) {
     res.status(400).json({ error: "Invalid playlist id" });
@@ -692,8 +726,8 @@ router.put("/api/playlists/:id/seeds", (req, res) => {
     return;
   }
   const seedTrackIds = parseRadioSeedIds(req.body?.seedTrackIds);
-  if (seedTrackIds.length < 1 || seedTrackIds.length > 12) {
-    res.status(400).json({ error: "Select between 1 and 12 seed tracks" });
+  if (seedTrackIds.length < 1 || seedTrackIds.length > 40) {
+    res.status(400).json({ error: "Select between 1 and 40 seed tracks" });
     return;
   }
   const seeds = loadRadioSeeds(seedTrackIds);
@@ -701,7 +735,7 @@ router.put("/api/playlists/:id/seeds", (req, res) => {
     res.status(400).json({ error: "No valid seed tracks found in the library" });
     return;
   }
-  const { filters } = pickRadioFilter(seeds, appState.settings.maxTracksPerPlaylist);
+  const { filters } = await pickRadioFilter(seeds, appState.settings.maxTracksPerPlaylist);
   const description = radioSeedDescription(filters, seeds.length);
   db.prepare("UPDATE playlists SET filter_json = ?, seeds_json = ?, description = ?, updated_at = ? WHERE id = ?")
     .run(JSON.stringify(filters), JSON.stringify(seeds.map((seed) => seed.id)), description, new Date().toISOString(), id);

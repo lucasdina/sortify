@@ -185,12 +185,14 @@ function TrackRow({
   track,
   expanded,
   onToggle,
-  seed
+  seed,
+  albumSeed
 }: {
   track: Track;
   expanded: boolean;
   onToggle: () => void;
   seed?: { isSeed: boolean; onToggleSeed: (id: number) => void };
+  albumSeed?: { busy: boolean; onToggle: (artist: string, album: string) => void };
 }) {
   const analysis = hasAudioAnalysis(track) ? track.audioFeatures : null;
   return (
@@ -221,6 +223,17 @@ function TrackRow({
               aria-pressed={seed.isSeed}
             >
               📻 {seed.isSeed ? "Seed" : "Seed?"}
+            </button>
+          )}
+          {seed && albumSeed && track.album && (
+            <button
+              type="button"
+              className="ghost-button filterSaveBtn radioSeedBtn"
+              onClick={(e) => { e.stopPropagation(); albumSeed.onToggle(track.artist ?? "", track.album ?? ""); }}
+              disabled={albumSeed.busy}
+              title={`Seed the whole album "${track.album}" by ${track.artist || "Unknown Artist"} (adds or removes all of its tracks as seeds)`}
+            >
+              {albumSeed.busy ? "…" : "📻 Album"}
             </button>
           )}
         </div>
@@ -353,6 +366,7 @@ function App() {
   const [filterPlaylistName, setFilterPlaylistName] = useState("");
   const [radioSeedIds, setRadioSeedIds] = useState<number[]>([]);
   const [editingRadioId, setEditingRadioId] = useState<number | null>(null);
+  const [albumSeedBusy, setAlbumSeedBusy] = useState(false);
 
   useEffect(() => {
     if (!searchQuery.trim()) {
@@ -762,6 +776,37 @@ function App() {
       setPlaylistTab("filter");
     } catch {
       setError("Could not load the seed tracks for this radio playlist.");
+    }
+  };
+
+  // Seed (or un-seed) an entire album at once: fetch the album's track ids and
+  // add all of them to the radio seeds. Toggling again once the album is mostly
+  // seeded removes all of its tracks, so the button is a two-way action.
+  const toggleAlbumSeeds = async (artist: string, album: string) => {
+    if (!artist || !album || albumSeedBusy) return;
+    setAlbumSeedBusy(true);
+    setError(null);
+    try {
+      const url = `/api/tracks/album-ids?${new URLSearchParams({ artist, album })}`;
+      const data = await callApi<{ artist: string; album: string; count: number; trackIds: number[] }>(url);
+      const ids = data.trackIds;
+      if (ids.length === 0) {
+        setError(`No library tracks found for album "${album}" by ${artist}.`);
+        return;
+      }
+      setRadioSeedIds((prev) => {
+        const already = ids.filter((id) => prev.includes(id)).length;
+        if (already >= Math.ceil(ids.length / 2)) {
+          const drop = new Set(ids);
+          return prev.filter((id) => !drop.has(id));
+        }
+        const add = ids.filter((id) => !prev.includes(id)).slice(0, 40 - prev.length);
+        return [...prev, ...add];
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load the album's tracks.");
+    } finally {
+      setAlbumSeedBusy(false);
     }
   };
 
@@ -1658,10 +1703,14 @@ function App() {
                                 setRadioSeedIds((prev) =>
                                   prev.includes(id)
                                     ? prev.filter((x) => x !== id)
-                                    : prev.length >= 12
+                                    : prev.length >= 40
                                       ? prev
                                       : [...prev, id]
                                 )
+                            }}
+                            albumSeed={{
+                              busy: albumSeedBusy,
+                              onToggle: (artist, album) => { void toggleAlbumSeeds(artist, album); }
                             }}
                           />
                         ))}

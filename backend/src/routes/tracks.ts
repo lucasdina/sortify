@@ -74,6 +74,26 @@ function queryNumberParam(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+// Lightweight album lookup for radio "seed the whole album" — returns track
+// ids only (no tag/feature payloads), capped so huge remix albums stay cheap.
+router.get("/api/tracks/album-ids", (req, res) => {
+  const artist = String(req.query.artist ?? "").trim();
+  const album = String(req.query.album ?? "").trim();
+  if (!artist || !album) {
+    res.status(400).json({ error: "artist and album query parameters are required" });
+    return;
+  }
+  const rows = db
+    .prepare(
+      `SELECT id FROM tracks
+       WHERE LOWER(artist) = LOWER(?) AND LOWER(album) = LOWER(?)
+       ORDER BY id
+       LIMIT 100`
+    )
+    .all(artist, album) as Array<{ id: number }>;
+  res.json({ artist, album, count: rows.length, trackIds: rows.map((row) => row.id) });
+});
+
 router.get("/api/tracks/filter", (req, res) => {
   const filters: Record<string, unknown> = {
     // The frontend sends tags as a single comma-joined value (see buildFilterUrl);
