@@ -142,6 +142,7 @@ export const NON_ANCHOR_TAGS = new Set([
   "remix",
   "rarity",
   "demo",
+  "processed", // production-state descriptor, not a genre
   // umbrella descriptor too broad to define a set (subgenres anchor their own)
   "electronic",
   // performer descriptors
